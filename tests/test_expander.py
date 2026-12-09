@@ -209,8 +209,23 @@ def test_cleaning_cano_post_replacement_and_variants_deduplication(monkeypatch):
     assert service.translate("ca-n\u00f4 v\u1ec1 \u0111\u00edch") == "speedboat at sea"
 
     service.translate = lambda _text: "CANO V\u1ec0 \u0110\u00cdCH"
+    monkeypatch.setenv("SPATIAL_KIS_TRANSLATION_ENGINE", "local")
     monkeypatch.setattr(expander_module, "_EXPANDER_INSTANCE", service)
     assert expander_module.variants("cano v\u1ec1 \u0111\u00edch") == ["cano v\u1ec1 \u0111\u00edch"]
+
+
+def test_variants_prefers_google_and_falls_back_to_local(monkeypatch):
+    monkeypatch.delenv("SPATIAL_KIS_TRANSLATION_ENGINE", raising=False)
+    monkeypatch.setattr(expander_module, "google_translate", lambda _: "a boat")
+    monkeypatch.setattr(expander_module, "expander", lambda: pytest.fail("Local translator loaded"))
+    assert expander_module.variants(" thuy\u1ec1n ") == ["thuy\u1ec1n", "a boat"]
+
+    def unavailable(_):
+        raise TimeoutError()
+
+    monkeypatch.setattr(expander_module, "google_translate", unavailable)
+    monkeypatch.setattr(expander_module, "expander", lambda: SimpleNamespace(expand=lambda text: [text, "boat"]))
+    assert expander_module.variants("thuy\u1ec1n") == ["thuy\u1ec1n", "boat"]
 
 
 @pytest.mark.parametrize("setting", ["1", "true", "yes"])

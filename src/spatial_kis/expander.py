@@ -1,12 +1,15 @@
-"""Offline-only Vietnamese query expansion with thread-safe initialization and visual prompt normalization."""
+"""Vietnamese query translation with Google Translate and a local fallback."""
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 import threading
 import warnings
 from functools import lru_cache
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
 import torch
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
@@ -217,6 +220,29 @@ def expander() -> LocalExpander | None:
     return _EXPANDER_INSTANCE
 
 
+@lru_cache(maxsize=1024)
+def google_translate(text: str) -> str:
+    params = urlencode({"client": "gtx", "sl": "vi", "tl": "en", "dt": "t", "q": text})
+    with urlopen(f"https://translate.googleapis.com/translate_a/single?{params}", timeout=4) as response:
+        payload = json.load(response)
+    try:
+        translated = "".join(part[0] for part in payload[0] if part and part[0]).strip()
+    except (TypeError, IndexError, KeyError) as error:
+        raise ValueError("Unexpected Google Translate response") from error
+    if not translated:
+        raise ValueError("Empty Google Translate response")
+    return translated
+
+
 def variants(text: str) -> list[str]:
+    text = text.strip()
+    if not text:
+        return []
+    if os.getenv("SPATIAL_KIS_TRANSLATION_ENGINE", "google").strip().lower() == "google":
+        try:
+            translated = google_translate(text)
+            return [text, translated] if translated.casefold() != text.casefold() else [text]
+        except (OSError, ValueError):
+            logger.warning("Google Translate unavailable; using the local translator")
     service = expander()
     return service.expand(text) if service else [text]

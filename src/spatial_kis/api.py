@@ -48,7 +48,7 @@ VIDEO_ROOT = find_video_root()
 MILVUS_URI = os.environ.get("MILVUS_URI", "http://localhost:19530")
 BACKEND_MODE = os.environ.get("SPATIAL_KIS_BACKEND", "auto").lower()
 HISTORY_PATH = ARTIFACT / "session_history.jsonl"
-BENCHMARK_INDEX = Path(os.environ.get("SPATIAL_KIS_BENCHMARK_INDEX", ARTIFACT.parent / "tkis_benchmark"))
+BENCHMARK_INDEX = Path(os.environ.get("SPATIAL_KIS_BENCHMARK_INDEX", ARTIFACT.resolve().parent / "tkis_benchmark"))
 MODEL_CACHE = Path(os.environ.get("SPATIAL_KIS_MODEL_CACHE", Path(__file__).resolve().parents[3] / ".hf-cache"))
 SIGLIP_MODELS = {
     "siglip2": ("google/siglip2-base-patch16-224", 768),
