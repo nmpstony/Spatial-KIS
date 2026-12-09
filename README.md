@@ -108,6 +108,9 @@ thư mục artifact, hoặc chọn thư mục khác qua `SPATIAL_KIS_BENCHMARK_I
 Thứ tự keyframe trong embedding phải khớp với `memmap_index/records.pkl`.
 `SPATIAL_KIS_MODEL_CACHE` chỉ định nơi lưu checkpoint nếu dùng cache riêng.
 OpenCLIP dùng index của artifact và hỗ trợ truy vấn theo vùng 3×3.
+Khi chưa có kết quả prompt, **Search OCR** và **Search ASR** tìm độc lập.
+Khi đã có keyframe từ prompt, **Filter OCR** giữ keyframe có chữ khớp và **Filter ASR** giữ keyframe nằm trong đoạn lời thoại khớp.
+Hai bộ lọc có thể dùng đồng thời và giữ thứ tự xếp hạng từ prompt.
 Khi bật dịch tự động hoặc bấm **Translate**, demo dùng Google Translate.
 Khi dịch qua mạng thất bại, demo dùng bộ dịch local. Đặt
 `SPATIAL_KIS_TRANSLATION_ENGINE=local` để chỉ dùng bộ dịch local.

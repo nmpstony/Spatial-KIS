@@ -100,10 +100,17 @@ class SearchRequest(BaseModel):
     video_filter: list[str] | None = None
 
 
+class CsvKeyframe(BaseModel):
+    video_id: str
+    timestamp_ms: int = Field(ge=0)
+    frame_id: int | None = Field(default=None, ge=0)
+
+
 class CsvSearchRequest(BaseModel):
     query: str = ""
     limit: int = Field(default=80, ge=1, le=500)
     video_filter: list[str] | None = None
+    keyframes: list[CsvKeyframe] | None = Field(default=None, max_length=500)
 
 
 class CsvUploadRequest(BaseModel):
@@ -419,6 +426,9 @@ def csv_status_endpoint() -> dict:
 
 
 def _csv_search(engine_csv: CsvSearchEngine, req: CsvSearchRequest) -> dict:
+    if req.keyframes is not None:
+        keyframes = [(item.video_id, item.timestamp_ms, item.frame_id) for item in req.keyframes]
+        return engine_csv.search(req.query, keyframes=keyframes)
     try:
         engine = local_engine() if use_local_engine() else None
     except Exception:

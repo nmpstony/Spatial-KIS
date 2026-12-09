@@ -502,9 +502,28 @@ $('#video-filter-input')?.addEventListener('input', updateScopeSummary);
 $('#use-video-filter')?.addEventListener('change', updateScopeSummary);
 updateScopeSummary();
 
-// OCR and ASR searches each own their request and results.
+// A transcript search either returns its own results or filters the current prompt results.
 function searchError(response, data) {
   return new Error(typeof data.detail === 'string' ? data.detail : `HTTP ${response.status}`);
+}
+
+function clearTranscriptSearch(search) {
+  search.controller?.abort();
+  search.controller = null;
+  search.filterMode = false;
+  search.matchedIndices = null;
+  search.button.disabled = false;
+  search.section.hidden = true;
+  search.section.replaceChildren();
+}
+
+function setPromptResults(items) {
+  lastVisualResults = items;
+  for (const [source, search] of Object.entries(transcriptSearches)) {
+    if (search.filterMode) clearTranscriptSearch(search);
+    search.button.textContent = `${items.length ? 'Filter' : 'Search'} ${source.toUpperCase()}`;
+  }
+  renderVisualResults();
 }
 
 async function runTranscriptSearch(source) {
@@ -517,24 +536,23 @@ async function runTranscriptSearch(source) {
   search.controller?.abort();
   const controller = new AbortController();
   search.controller = controller;
+  const filterMode = lastVisualResults.length > 0;
+  search.filterMode = filterMode;
   search.button.disabled = true;
   const label = source.toUpperCase();
   const heading = document.createElement('div');
   heading.className = 'evidence-section-header';
   const status = document.createElement('span');
   status.setAttribute('role', 'status');
-  status.textContent = `Searching ${label}…`;
+  status.textContent = filterMode ? `Filtering prompt results with ${label}…` : `Searching ${label}…`;
   const actions = document.createElement('div');
   const clear = document.createElement('button');
   clear.type = 'button';
   clear.className = 'secondary-btn';
-  clear.textContent = `Clear ${label} results`;
+  clear.textContent = filterMode ? `Clear ${label} filter` : `Clear ${label} results`;
   clear.addEventListener('click', () => {
-    controller.abort();
-    search.controller = null;
-    search.button.disabled = false;
-    search.section.hidden = true;
-    search.section.replaceChildren();
+    clearTranscriptSearch(search);
+    if (filterMode) renderVisualResults();
   });
   actions.append(clear);
   heading.append(status, actions);
@@ -542,16 +560,35 @@ async function runTranscriptSearch(source) {
   search.section.hidden = false;
 
   const videos = getScopeFilterTokens();
+  const request = filterMode
+    ? {
+        query,
+        keyframes: lastVisualResults.map((item) => ({
+          video_id: item.video_stem || item.video_id,
+          frame_id: item.frame_id,
+          timestamp_ms: item.timestamp_ms ?? Math.round(item.timestamp * 1000),
+        })),
+      }
+    : { query, limit: 200, video_filter: videos.length ? videos : null };
   try {
     const response = await fetch(search.endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, limit: 200, video_filter: videos.length ? videos : null }),
+      body: JSON.stringify(request),
       signal: controller.signal,
     });
     const data = await response.json().catch(() => ({}));
     if (search.controller !== controller) return;
     if (!response.ok) throw searchError(response, data);
+    if (filterMode) {
+      if (!Array.isArray(data.matched_indices)) throw new Error('Invalid keyframe filter response');
+      search.matchedIndices = new Set(data.matched_indices);
+      status.textContent = `${label} · ${search.matchedIndices.size} / ${lastVisualResults.length} prompt results match “${query}”`;
+      renderVisualResults();
+      if (window.innerWidth <= 960) setSidebar(false);
+      search.section.scrollIntoView({ block: 'nearest' });
+      return;
+    }
     const matches = data.matches || [];
     status.textContent = `${label} · ${matches.length} results for “${query}”`;
     const grid = document.createElement('div');
@@ -652,8 +689,7 @@ async function runSearch() {
     const data = await response.json().catch(() => ({}));
     if (generation !== visualGeneration) return;
     if (!response.ok) throw searchError(response, data);
-    lastVisualResults = data.results || [];
-    renderVisualResults();
+    setPromptResults(data.results || []);
     const elapsed = Math.round(performance.now() - started);
     statusEl.textContent = `${modelLabel} · ${lastVisualResults.length} results · ${getVisualCandidateVideos().length} videos · ${elapsed} ms`;
   } catch (error) {
@@ -672,8 +708,7 @@ clearVisualButton.addEventListener('click', () => {
   ++visualGeneration;
   visualSearchController?.abort();
   visualSearchController = null;
-  lastVisualResults = [];
-  renderVisualResults();
+  setPromptResults([]);
   statusEl.textContent = 'Prompt results cleared.';
   $('#search').disabled = false;
   clearVisualButton.disabled = true;
@@ -726,11 +761,15 @@ function createResultCard(item) {
 function renderVisualResults() {
   if (!results) return;
   results.replaceChildren();
-  let visible = lastVisualResults;
+  const filters = Object.values(transcriptSearches).map((search) => search.matchedIndices).filter(Boolean);
+  let visible = filters.length
+    ? lastVisualResults.filter((_, idx) => filters.every((matches) => matches.has(idx)))
+    : lastVisualResults;
   const beforeHide = visible.length;
   if (hideSubmitted) visible = visible.filter((item) => !itemIsSubmitted(item));
   visible.forEach((item) => results.append(createResultCard(item)));
-  if (resultCount) resultCount.textContent = `${visible.length}${hideSubmitted && beforeHide !== visible.length ? ` / ${beforeHide}` : ''} results`;
+  const total = filters.length ? lastVisualResults.length : beforeHide;
+  if (resultCount) resultCount.textContent = `${visible.length}${total !== visible.length ? ` / ${total}` : ''} results`;
 }
 
 function applyDensity() {

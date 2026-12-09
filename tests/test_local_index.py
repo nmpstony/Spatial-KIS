@@ -14,6 +14,34 @@ from spatial_kis.local_index import (
 )
 
 
+def test_transcript_filters_match_prompt_keyframes_before_transcript_limits(tmp_path):
+    (tmp_path / "ocr.csv").write_text(
+        "video_id,frame_id,timestamp,text\n"
+        "L01_V001,1,1.0,signboard\n"
+        "L01_V001,11,2.0,signboard\n"
+        "L01_V001,,3.01,signboard\n"
+        "L01_V002,10,2.0,signboard\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "asr.csv").write_text(
+        "video_id,start,end,text\nL01_V001,2.0,3.011,signboard\n",
+        encoding="utf-8",
+    )
+    candidates = [
+        ("L01_V001.mp4", 3011, 15),
+        ("L01_V001", 2000, 10),
+        ("L01_V001", 2000, 11),
+        ("L01_V001", 3012, 16),
+        ("L01_V003", 2000, 11),
+    ]
+    ocr = CsvSearchEngine(tmp_path)
+    asr = CsvSearchEngine(tmp_path, source="asr")
+    assert len(ocr.search("signboard", limit=1)["matches"]) == 1
+    assert ocr.search("signboard", limit=1, keyframes=candidates)["matched_indices"] == [0, 2, 3]
+    assert asr.search("signboard", limit=1, keyframes=candidates)["matched_indices"] == [0, 1, 2]
+    assert ocr.search("signboard", keyframes=[])["matched_indices"] == []
+
+
 def test_clean_video_name_strips_extension_and_directory():
     assert clean_video_name("L01_V001.mp4") == "L01_V001"
     assert clean_video_name("L01/L01_V002.MP4") == "L01_V002"

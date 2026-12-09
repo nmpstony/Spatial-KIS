@@ -1367,9 +1367,11 @@ class CsvSearchEngine:
         limit: int = 80,
         allowed_videos: set[str] | None = None,
         fuzzy: bool = True,
+        *,
+        keyframes: list[tuple[str, int, int | None]] | None = None,
     ) -> dict:
         with self._lock:
-            return self._search_unlocked(query, limit, allowed_videos, fuzzy)
+            return self._search_unlocked(query, limit, allowed_videos, fuzzy, keyframes)
 
     def _search_unlocked(
         self,
@@ -1377,9 +1379,12 @@ class CsvSearchEngine:
         limit: int = 80,
         allowed_videos: set[str] | None = None,
         fuzzy: bool = True,
+        keyframes: list[tuple[str, int, int | None]] | None = None,
     ) -> dict:
         self.reload_if_needed()
         q_raw = query.strip()
+        if keyframes is not None and (not keyframes or not q_raw):
+            return {"matched_indices": []}
         if not q_raw:
             return {"source": self.source, "query": "", "video_ids": [], "matches": [], "total_rows": len(self.rows), "files": self.files_info}
 
@@ -1428,12 +1433,22 @@ class CsvSearchEngine:
             if allowed_videos is not None
             else None
         )
+        keyframes_by_video: dict[str, list[tuple[int, int, int | None]]] = defaultdict(list)
+        matched_indices: set[int] = set()
+        if keyframes is not None:
+            for idx, (video_id, timestamp_ms, frame_id) in enumerate(keyframes):
+                keyframes_by_video[clean_video_name(video_id).upper()].append((idx, timestamp_ms, frame_id))
+            allowed_upper = set(keyframes_by_video)
 
         cand_indices = self._candidate_row_indices(terms, allowed_upper, fuzzy)
 
         for ridx in cand_indices:
             r = self.rows[ridx]
             stem = r["video_stem"]
+            if keyframes is not None:
+                row_candidates = self._keyframes_at_row(r, keyframes_by_video[stem])
+                if not row_candidates or row_candidates <= matched_indices:
+                    continue
             t_low = r["text_low"]
             t_norm = r["text_norm"]
             t_ocr = r["text_ocr"]
@@ -1513,6 +1528,9 @@ class CsvSearchEngine:
                         row_score += f_score
 
             if hit_idxs:
+                if keyframes is not None:
+                    matched_indices.update(row_candidates)
+                    continue
                 video_term_hits[stem].update(hit_idxs)
                 if row_best_tier > video_best_tier[stem]:
                     video_best_tier[stem] = row_best_tier
@@ -1539,6 +1557,9 @@ class CsvSearchEngine:
                         "match_type": match_type,
                     })
 
+        if keyframes is not None:
+            return {"matched_indices": sorted(matched_indices)}
+
         # Prefer videos containing ALL terms, then exact > OCR-normalized > fuzzy, then hit count
         all_term_videos = [v for v, hits in video_term_hits.items() if len(hits) == len(terms)]
         target_videos = all_term_videos if all_term_videos else list(video_term_hits.keys())
@@ -1564,6 +1585,25 @@ class CsvSearchEngine:
             "matches": filtered_snippets,
             "total_rows": len(self.rows),
             "files": self.files_info,
+        }
+
+    def _keyframes_at_row(self, row: dict, candidates: list[tuple[int, int, int | None]]) -> set[int]:
+        timestamp = row["timestamp"]
+        if self.source == "asr":
+            if timestamp is None:
+                return set()
+            end = row["end_timestamp"]
+            start_ms = round(timestamp * 1000)
+            end_ms = start_ms if end is None else round(end * 1000)
+            return {idx for idx, ms, _ in candidates if start_ms <= ms <= end_ms}
+
+        row_frame_id = row["frame_id"]
+        # OCR CSVs can round timestamps to two decimals. Prefer the exact frame ID when present.
+        row_ms = None if timestamp is None else round(timestamp * 1000)
+        return {
+            idx for idx, ms, frame_id in candidates
+            if (row_frame_id == frame_id if row_frame_id is not None and frame_id is not None
+                else row_ms is not None and abs(row_ms - ms) <= 5)
         }
 
 
