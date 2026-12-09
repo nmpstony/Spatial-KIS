@@ -8,6 +8,7 @@ import re
 import threading
 import unicodedata
 from collections import defaultdict
+from copy import copy
 from functools import update_wrapper
 from pathlib import Path
 from typing import Iterable
@@ -72,6 +73,7 @@ class LocalMemmapIndex:
     def __init__(self, artifact_root: Path) -> None:
         self._fp32_lock = threading.Lock()
         self._fp32_cache: dict[int, torch.Tensor] = {}
+        self._cache_full_frame = True
         self.artifact_root = artifact_root
         self.index_dir = artifact_root / "memmap_index"
         self.meta_path = self.index_dir / "meta.json"
@@ -90,6 +92,17 @@ class LocalMemmapIndex:
         for region_id in range(10):
             path = self.index_dir / f"region_{region_id}.fp16.bin"
             self._mmaps[region_id] = np.memmap(path, dtype=np.float16, mode="r", shape=(self.count, self.dim))
+
+    def with_full_frame_embeddings(self, path: Path, dim: int) -> LocalMemmapIndex:
+        """Share the row metadata while using a different model's full-frame vectors."""
+        matrix = np.memmap(path, dtype=np.float16, mode="r", shape=(self.count, dim))
+        index = copy(self)
+        index.dim = dim
+        index._mmaps = {0: matrix}
+        index._fp32_lock = threading.Lock()
+        index._fp32_cache = {}
+        index._cache_full_frame = False
+        return index
 
     def build(self) -> None:
         print(f"[LocalMemmapIndex] Building memory-mapped index from {self.artifact_root}...", flush=True)
@@ -171,7 +184,7 @@ class LocalMemmapIndex:
 
     def _matmul_region(self, region_id: int, q_tensor: torch.Tensor) -> torch.Tensor:
         """Multiply region [N, dim] by q_tensor [dim, M] without evicting OS page cache."""
-        if region_id == 0:
+        if region_id == 0 and self._cache_full_frame:
             return torch.matmul(self._region_tensor_fp32(0), q_tensor)
         mmap_arr = self._mmaps[region_id]
         n = self.count

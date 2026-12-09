@@ -19,32 +19,22 @@ const inspect = $('#inspect');
 const player = $('#player');
 const details = $('#details');
 const dresStatus = $('#dres-status');
-const csvQueryInput = $('#csv-query-input');
-const asrQueryInput = $('#asr-query-input');
-const csvResultsBar = $('#csv-results-bar');
-const evidenceSection = $('#ocr-results-section');
-const candidateBadge = $('#ocr-candidate-badge');
 const resultCount = $('#result-count');
+const modelSelect = $('#search-model');
+const clearVisualButton = $('#clear-visual-results');
+const transcriptSearches = {
+  ocr: { input: $('#csv-query-input'), button: $('#ocr-search'), section: $('#ocr-results-section'), endpoint: '/api/csv/search', controller: null },
+  asr: { input: $('#asr-query-input'), button: $('#asr-search'), section: $('#asr-results-section'), endpoint: '/api/asr/search', controller: null },
+};
 
 let currentInspectItem = null;
 let segmentPlayback = false;
 let lastVisualResults = [];
-let lastVisualLatencyMs = 0;
-let baselineVisualResults = null;
-let baselineVisualLatencyMs = 0;
-let baselineVisualScope = null;
-let activeCombinedFilter = null;
-let combineMode = localStorage.getItem('spatialKis.filterCombineMode') === 'or' ? 'or' : 'and';
 let gridDensity = localStorage.getItem('spatialKis.gridDensity') === 'compact' ? 'compact' : 'comfortable';
 let hideSubmitted = localStorage.getItem('spatialKis.hideSubmitted') === 'true';
-let evidenceShowAll = false;
 let visualSearchController = null;
 let visualGeneration = 0;
-let ocrAbortController = null;
-let asrAbortController = null;
 let neighborsAbortController = null;
-let filterGeneration = 0;
-const modalityCaches = { ocr: new Map(), asr: new Map() };
 const submittedKeys = new Set();
 const copiedKeys = new Set();
 const inFlightSubmissions = new Set();
@@ -81,22 +71,6 @@ function getVisualCandidateVideos() {
 function getScopeFilterTokens() {
   if (!$('#use-video-filter')?.checked) return [];
   return ($('#video-filter-input')?.value || '').split(/[\s,;]+/).map((value) => value.trim()).filter(Boolean);
-}
-
-function scopeSignature() {
-  const enabled = Boolean($('#use-video-filter')?.checked);
-  return `${enabled ? 'on' : 'off'}:${getScopeFilterTokens().map((value) => value.toUpperCase()).sort().join(',')}`;
-}
-
-function cacheKey(signature, query) {
-  return `${signature}::${query.trim()}`;
-}
-
-function cacheSet(source, key, value) {
-  const cache = modalityCaches[source];
-  if (cache.has(key)) cache.delete(key);
-  cache.set(key, value);
-  while (cache.size > 30) cache.delete(cache.keys().next().value);
 }
 
 function showToast(message, tone = 'info') {
@@ -442,17 +416,22 @@ function addConditionToScene(list, value = { text: '', region: 'all', weight: 1,
   const query = $('.query-text', wrapper);
   const expanded = $('.expanded-input', wrapper);
   const expandButton = $('.expand-btn', wrapper);
+  $('.region-select', wrapper).disabled = modelSelect.value !== 'openclip';
   $('.delete-btn', wrapper).addEventListener('click', () => {
     if ($$('.condition-wrapper', list).length > 1) wrapper.remove();
     else { query.value = ''; expanded.value = ''; }
   });
   expandButton.addEventListener('click', async () => {
-    if (!query.value.trim()) return;
+    const text = query.value.trim();
+    if (!text) return;
     expandButton.disabled = true;
     try {
-      const response = await fetch('/api/expand', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: query.value.trim(), region: 'all', weight: 1, stage: 1 }) });
+      const response = await fetch('/api/expand', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
       const data = await response.json();
-      if (response.ok) { expanded.value = data.variants?.at(-1) || query.value.trim(); expanded.dataset.auto = 'true'; }
+      if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+      if (query.value.trim() === text) { expanded.value = data.variants?.at(-1) || text; expanded.dataset.auto = 'true'; }
+    } catch (error) {
+      showToast(`Translation failed: ${error.message}`, 'error');
     } finally { expandButton.disabled = false; }
   });
   query.addEventListener('input', () => { if (expanded.dataset.auto === 'true') expanded.value = ''; });
@@ -492,7 +471,8 @@ function getConditions() {
       const text = $('.query-text', wrapper)?.value.trim();
       const expanded = $('.expanded-input', wrapper)?.value.trim();
       if (!text && !expanded) return;
-      conditions.push({ text: text || expanded, region: $('.region-select', wrapper)?.value || 'all', weight: Number($('.weight-input', wrapper)?.value) || 1, stage: Math.min(index + 1, 10), variants: expanded ? [expanded] : null });
+      const region = modelSelect.value === 'openclip' ? $('.region-select', wrapper).value : 'all';
+      conditions.push({ text: text || expanded, region, weight: Number($('.weight-input', wrapper)?.value) || 1, stage: Math.min(index + 1, 10), variants: expanded ? [expanded] : null });
     });
   });
   return conditions;
@@ -500,6 +480,9 @@ function getConditions() {
 
 addSceneBox();
 $('#add-scene')?.addEventListener('click', addSceneBox);
+modelSelect.addEventListener('change', () => {
+  $$('.region-select', scenesContainer).forEach((select) => { select.disabled = modelSelect.value !== 'openclip'; });
+});
 
 // Scope presets.
 function updateScopeSummary() {
@@ -519,234 +502,110 @@ $('#video-filter-input')?.addEventListener('input', updateScopeSummary);
 $('#use-video-filter')?.addEventListener('change', updateScopeSummary);
 updateScopeSummary();
 
-// Combined OCR + ASR filtering.
-function normalizeModalityResult(data, source) {
-  const videoIds = [...new Set((data.video_ids || []).map((id) => String(id).toUpperCase()))];
-  const matches = (data.matches || []).map((match) => ({ ...match, source }));
-  const byVideo = {};
-  matches.forEach((match) => { const stem = String(match.video_id || '').toUpperCase(); if (stem && !byVideo[stem]) byVideo[stem] = match; });
-  return { ...data, source, videoIds, videoSet: new Set(videoIds), matches, byVideo };
+// OCR and ASR searches each own their request and results.
+function searchError(response, data) {
+  return new Error(typeof data.detail === 'string' ? data.detail : `HTTP ${response.status}`);
 }
 
-function combineSets(baseVideos, ocrResult, asrResult, mode) {
-  const base = new Set(baseVideos.map((id) => id.toUpperCase()));
-  let combined;
-  if (ocrResult && asrResult) combined = mode === 'and'
-    ? new Set([...ocrResult.videoSet].filter((id) => asrResult.videoSet.has(id)))
-    : new Set([...ocrResult.videoSet, ...asrResult.videoSet]);
-  else combined = new Set((ocrResult || asrResult)?.videoSet || []);
-  return base.size ? new Set([...combined].filter((id) => base.has(id))) : combined;
-}
-
-function commitCombined(signature, ocrResult, asrResult, videoSet, direct = false) {
-  activeCombinedFilter = { signature, mode: combineMode, direct, ocr: ocrResult, asr: asrResult, videoSet };
-  evidenceShowAll = false;
-  renderEvidence();
-  renderVisualResults();
-  updateFilterSummary();
-}
-
-async function applyTextFilterToVisual(signature, ocrResult, asrResult, generation, visualGen) {
-  if (generation !== filterGeneration || visualGen !== visualGeneration || scopeSignature() !== signature) return;
-  const combinedVideoSet = combineSets([], ocrResult, asrResult, combineMode);
-  const conditions = getConditions();
-  if (!conditions.length) {
-    lastVisualResults = [];
-    lastVisualLatencyMs = 0;
-    commitCombined(signature, ocrResult, asrResult, combinedVideoSet, true);
-    statusEl.textContent = `${combinedVideoSet.size} videos matched OCR/ASR · direct corpus evidence`;
+async function runTranscriptSearch(source) {
+  const search = transcriptSearches[source];
+  const query = search.input.value.trim();
+  if (!query) {
+    search.input.focus();
     return;
   }
+  search.controller?.abort();
+  const controller = new AbortController();
+  search.controller = controller;
+  search.button.disabled = true;
+  const label = source.toUpperCase();
+  const heading = document.createElement('div');
+  heading.className = 'evidence-section-header';
+  const status = document.createElement('span');
+  status.setAttribute('role', 'status');
+  status.textContent = `Searching ${label}…`;
+  const actions = document.createElement('div');
+  const clear = document.createElement('button');
+  clear.type = 'button';
+  clear.className = 'secondary-btn';
+  clear.textContent = `Clear ${label} results`;
+  clear.addEventListener('click', () => {
+    controller.abort();
+    search.controller = null;
+    search.button.disabled = false;
+    search.section.hidden = true;
+    search.section.replaceChildren();
+  });
+  actions.append(clear);
+  heading.append(status, actions);
+  search.section.replaceChildren(heading);
+  search.section.hidden = false;
 
-  if (!combinedVideoSet.size) {
-    lastVisualResults = [];
-    lastVisualLatencyMs = 0;
-    commitCombined(signature, ocrResult, asrResult, combinedVideoSet, false);
-    candidateBadge.textContent = '0 visual results · 0 videos matched OCR/ASR filter';
-    candidateBadge.dataset.state = 'ok';
-    statusEl.textContent = '0 visual results · 0 videos matched OCR/ASR filter';
-    return;
-  }
-
-  visualSearchController?.abort();
-  visualSearchController = new AbortController();
-  const request = {
-    conditions,
-    result_limit: 120,
-    diversify: Boolean($('#diversify')?.checked),
-    expand: Boolean($('#expand')?.checked),
-    max_temporal_gap: Number($('#temporal-gap')?.value) || 45,
-    video_filter: [...combinedVideoSet],
-  };
-  candidateBadge.textContent = `${combinedVideoSet.size} OCR/ASR videos matched · re-ranking visual scenes…`;
-  statusEl.textContent = `Searching visual scenes inside ${combinedVideoSet.size} OCR/ASR videos…`;
-  const started = performance.now();
+  const videos = getScopeFilterTokens();
   try {
-    const response = await fetch('/api/search', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request), signal: visualSearchController.signal });
+    const response = await fetch(search.endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, limit: 200, video_filter: videos.length ? videos : null }),
+      signal: controller.signal,
+    });
     const data = await response.json().catch(() => ({}));
-    if (generation !== filterGeneration || visualGen !== visualGeneration || scopeSignature() !== signature) return;
-    if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
-    lastVisualResults = data.results || [];
-    lastVisualLatencyMs = Math.round(performance.now() - started);
-    commitCombined(signature, ocrResult, asrResult, combinedVideoSet, false);
-    const visualVideos = getVisualCandidateVideos().length;
-    candidateBadge.textContent = `${combinedVideoSet.size} videos matched OCR/ASR · ${lastVisualResults.length} visual results in ${visualVideos} videos`;
-    candidateBadge.dataset.state = 'ok';
-    statusEl.textContent = `${lastVisualResults.length} visual results inside ${combinedVideoSet.size} OCR/ASR-matched videos · ${lastVisualLatencyMs} ms`;
+    if (search.controller !== controller) return;
+    if (!response.ok) throw searchError(response, data);
+    const matches = data.matches || [];
+    status.textContent = `${label} · ${matches.length} results for “${query}”`;
+    const grid = document.createElement('div');
+    grid.className = 'evidence-grid';
+    search.section.append(grid);
+
+    const render = (showAll) => {
+      const cards = (showAll ? matches : matches.slice(0, 8))
+        .map((match) => createResultCard(matchToItem(match, source)));
+      grid.replaceChildren(...cards);
+    };
+    render(false);
+    if (matches.length > 8) {
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'secondary-btn';
+      let showAll = false;
+      toggle.textContent = `Show all ${matches.length}`;
+      toggle.addEventListener('click', () => {
+        showAll = !showAll;
+        toggle.textContent = showAll ? 'Show first 8' : `Show all ${matches.length}`;
+        render(showAll);
+      });
+      actions.prepend(toggle);
+    }
+    if (window.innerWidth <= 960) setSidebar(false);
+    search.section.scrollIntoView({ block: 'nearest' });
   } catch (error) {
-    if (error.name !== 'AbortError' && generation === filterGeneration && visualGen === visualGeneration) {
-      candidateBadge.textContent = `Visual re-rank failed · ${error.message}`;
-      candidateBadge.dataset.state = 'error';
-      statusEl.textContent = `Visual re-rank failed: ${error.message}`;
+    if (search.controller === controller && error.name !== 'AbortError') {
+      status.textContent = `${label} search failed: ${error.message}`;
+    }
+  } finally {
+    if (search.controller === controller) {
+      search.controller = null;
+      search.button.disabled = false;
     }
   }
 }
 
-async function recombineFromCache() {
-  const signature = scopeSignature();
-  const ocrQuery = csvQueryInput?.value.trim() || '';
-  const asrQuery = asrQueryInput?.value.trim() || '';
-  const ocrResult = ocrQuery ? modalityCaches.ocr.get(cacheKey(signature, ocrQuery)) : null;
-  const asrResult = asrQuery ? modalityCaches.asr.get(cacheKey(signature, asrQuery)) : null;
-  if ((!ocrQuery || ocrResult) && (!asrQuery || asrResult) && (ocrQuery || asrQuery)) {
-    const generation = ++filterGeneration;
-    const visualGen = ++visualGeneration;
-    visualSearchController?.abort();
-    await applyTextFilterToVisual(signature, ocrResult, asrResult, generation, visualGen);
-  }
-  else updateFilterSummary();
+for (const [source, search] of Object.entries(transcriptSearches)) {
+  search.button.addEventListener('click', () => runTranscriptSearch(source));
+  search.input.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    runTranscriptSearch(source);
+  });
 }
+$$('[data-clear-input]').forEach((button) => button.addEventListener('click', () => {
+  const input = document.getElementById(button.dataset.clearInput);
+  input.value = '';
+  input.focus();
+}));
 
-async function fetchModality(source, query, videos, signal) {
-  const response = await fetch(source === 'ocr' ? '/api/csv/search' : '/api/asr/search', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query, limit: 200, video_filter: videos.length ? videos : null }), signal });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.detail || data.error || `HTTP ${response.status}`);
-  return normalizeModalityResult(data, source);
-}
-
-async function runCombinedFilter() {
-  const ocrQuery = csvQueryInput?.value.trim() || '';
-  const asrQuery = asrQueryInput?.value.trim() || '';
-  if (!ocrQuery && !asrQuery) { resetCombinedFilter(); return; }
-  const scopeVideos = getScopeFilterTokens();
-  const signature = scopeSignature();
-  const generation = ++filterGeneration;
-  const visualGen = ++visualGeneration;
-  visualSearchController?.abort();
-  ocrAbortController?.abort();
-  asrAbortController?.abort();
-  ocrAbortController = new AbortController();
-  asrAbortController = new AbortController();
-  const applyButton = $('#filter-apply-btn');
-  if (applyButton) { applyButton.disabled = true; applyButton.textContent = 'Filtering…'; }
-  candidateBadge.textContent = scopeVideos.length ? `Searching OCR / ASR within ${scopeVideos.length} scope tokens…` : 'Searching the full OCR / ASR corpus…';
-
-  await expandPendingConditions(visualGen);
-  if (generation !== filterGeneration || visualGen !== visualGeneration || scopeSignature() !== signature) {
-    if (generation === filterGeneration && applyButton) { applyButton.disabled = false; applyButton.textContent = 'Apply filters'; }
-    return;
-  }
-
-  const tasks = [];
-  const labels = [];
-  for (const [source, query, controller] of [['ocr', ocrQuery, ocrAbortController], ['asr', asrQuery, asrAbortController]]) {
-    if (!query) continue;
-    labels.push(source);
-    const key = cacheKey(signature, query);
-    const cached = modalityCaches[source].get(key);
-    tasks.push(cached ? Promise.resolve(cached) : fetchModality(source, query, scopeVideos, controller.signal).then((result) => { cacheSet(source, key, result); return result; }));
-  }
-  const settled = await Promise.allSettled(tasks);
-  if (generation !== filterGeneration || visualGen !== visualGeneration || scopeSignature() !== signature) {
-    if (generation === filterGeneration && applyButton) { applyButton.disabled = false; applyButton.textContent = 'Apply filters'; }
-    return;
-  }
-  const failed = settled.map((result, index) => result.status === 'rejected' && result.reason?.name !== 'AbortError' ? `${labels[index].toUpperCase()}: ${result.reason?.message || 'request failed'}` : null).filter(Boolean);
-  if (failed.length) {
-    candidateBadge.textContent = `Filter not changed · ${failed.join(' · ')}`;
-    candidateBadge.dataset.state = 'error';
-    if (csvResultsBar) { csvResultsBar.hidden = false; csvResultsBar.innerHTML = `<div class="evidence-summary"><span>⚠ ${escapeHtml(failed.join(' · '))}</span><span>Last valid filter retained</span></div>`; }
-  } else {
-    let ocrResult = null;
-    let asrResult = null;
-    settled.forEach((result, index) => { if (labels[index] === 'ocr') ocrResult = result.value; else asrResult = result.value; });
-    await applyTextFilterToVisual(signature, ocrResult, asrResult, generation, visualGen);
-  }
-  if (applyButton) { applyButton.disabled = false; applyButton.textContent = 'Apply filters'; }
-}
-
-function resetCombinedFilter() {
-  ++filterGeneration;
-  ++visualGeneration;
-  ocrAbortController?.abort();
-  asrAbortController?.abort();
-  visualSearchController?.abort();
-  activeCombinedFilter = null;
-  const applyButton = $('#filter-apply-btn');
-  if (applyButton) { applyButton.disabled = false; applyButton.textContent = 'Apply filters'; }
-  if (csvQueryInput) csvQueryInput.value = '';
-  if (asrQueryInput) asrQueryInput.value = '';
-  if (csvResultsBar) { csvResultsBar.hidden = true; csvResultsBar.replaceChildren(); }
-  if (evidenceSection) { evidenceSection.hidden = true; evidenceSection.replaceChildren(); }
-  if (baselineVisualResults !== null) {
-    lastVisualResults = baselineVisualResults;
-    lastVisualLatencyMs = baselineVisualLatencyMs;
-  }
-  renderVisualResults();
-  if (!lastVisualResults.length) {
-    const scopedBaseline = baselineVisualScope?.startsWith('on:') && baselineVisualScope !== 'on:';
-    statusEl.textContent = baselineVisualResults !== null ? `0 visual results · ${scopedBaseline ? 'scoped ' : ''}baseline restored` : 'No visual search yet.';
-  }
-  updateFilterSummary();
-}
-
-function updateFilterSummary() {
-  if (!candidateBadge) return;
-  const visualVideos = getVisualCandidateVideos();
-  if (!activeCombinedFilter) {
-    candidateBadge.textContent = visualVideos.length ? `${visualVideos.length} visual videos · filters disabled` : 'No visual search yet · direct corpus search available';
-    candidateBadge.dataset.state = '';
-    return;
-  }
-  const ocrCount = activeCombinedFilter.ocr?.videoIds.length;
-  const asrCount = activeCombinedFilter.asr?.videoIds.length;
-  if (activeCombinedFilter.direct) {
-    candidateBadge.textContent = `Direct corpus · ${activeCombinedFilter.videoSet.size} videos (OCR: ${ocrCount ?? 'off'} · ASR: ${asrCount ?? 'off'} · ${activeCombinedFilter.mode.toUpperCase()})`;
-  } else {
-    candidateBadge.textContent = `Showing ${activeCombinedFilter.videoSet.size} / ${visualVideos.length} visual videos (OCR: ${ocrCount ?? 'off'} · ASR: ${asrCount ?? 'off'} · ${activeCombinedFilter.mode.toUpperCase()})`;
-  }
-  candidateBadge.dataset.state = 'ok';
-}
-
-function evidenceChip(match, index, source) {
-  const start = Number(match.timestamp || 0);
-  const end = Number(match.end_timestamp ?? start);
-  const interval = source === 'asr' ? `[${formatTime(start, true)}–${formatTime(end, true)}]` : match.frame_id != null ? `#${match.frame_id}` : formatTime(start, true);
-  return `<button type="button" class="snippet-chip" data-source="${source}" data-index="${index}"><strong><span class="modality-badge ${source}">${source.toUpperCase()}</span> ${escapeHtml(match.video_id)}</strong><span class="interval">${escapeHtml(interval)} · ${escapeHtml(match.match_type || 'match')}</span><span>${escapeHtml(match.text || '')}</span></button>`;
-}
-
-function renderEvidence() {
-  if (!activeCombinedFilter || (!activeCombinedFilter.ocr && !activeCombinedFilter.asr)) return;
-  const intersectionOnly = Boolean(activeCombinedFilter.ocr && activeCombinedFilter.asr && activeCombinedFilter.mode === 'and');
-  const narrowMatches = (matches) => intersectionOnly
-    ? matches.filter((match) => activeCombinedFilter.videoSet.has(String(match.video_id || '').toUpperCase()))
-    : matches;
-  const ocrMatches = narrowMatches(activeCombinedFilter.ocr?.matches || []);
-  const asrMatches = narrowMatches(activeCombinedFilter.asr?.matches || []);
-  const evidenceCount = ocrMatches.length + asrMatches.length;
-  const evidenceLabel = intersectionOnly ? `Matched evidence (${evidenceCount} in intersection)` : (activeCombinedFilter.direct ? 'Direct corpus evidence' : 'Evidence across OCR/ASR matches');
-  csvResultsBar.hidden = false;
-  csvResultsBar.innerHTML = `<div class="evidence-summary"><span>${evidenceLabel}</span><b>${activeCombinedFilter.videoSet.size} combined videos · ${activeCombinedFilter.mode.toUpperCase()}</b></div><div class="evidence-groups">${activeCombinedFilter.ocr ? `<div class="evidence-group"><h4><span class="modality-badge ocr">OCR</span> ${ocrMatches.length}${intersectionOnly ? ' in intersection' : ''} visual-text matches</h4><div class="snippet-list">${ocrMatches.slice(0, 24).map((match, index) => evidenceChip(match, index, 'ocr')).join('') || '<span class="field-hint">No OCR matches</span>'}</div></div>` : ''}${activeCombinedFilter.asr ? `<div class="evidence-group"><h4><span class="modality-badge asr">ASR</span> ${asrMatches.length}${intersectionOnly ? ' in intersection' : ''} spoken-transcript matches</h4><div class="snippet-list">${asrMatches.slice(0, 24).map((match, index) => evidenceChip(match, index, 'asr')).join('') || '<span class="field-hint">No ASR matches</span>'}</div></div>` : ''}</div>`;
-  $$('.snippet-chip', csvResultsBar).forEach((chip) => chip.addEventListener('click', () => {
-    const matches = chip.dataset.source === 'ocr' ? ocrMatches : asrMatches;
-    const match = matches[Number(chip.dataset.index)];
-    if (match) inspectResult(matchToItem(match));
-  }));
-  renderEvidenceCards();
-}
-
-function matchToItem(match) {
-  const source = match.source || (match.end_timestamp != null ? 'asr' : 'ocr');
+function matchToItem(match, source) {
   const segment_start = Number(match.timestamp || 0);
   const segment_end = match.end_timestamp != null ? Number(match.end_timestamp) : null;
   const keyframeTimestamp = match.keyframe_timestamp != null ? Number(match.keyframe_timestamp) : NaN;
@@ -757,96 +616,68 @@ function matchToItem(match) {
   return { ...match, source, video_stem: match.video_id, keyframe_id: `${match.video_id}:${match.frame_id ?? Math.round(timestamp * fps)}`, frame_id: match.frame_id ?? Math.round(timestamp * fps), timestamp, timestamp_ms, segment_start, segment_end, fps, score: Number(match.match_score ?? 1) };
 }
 
-function renderEvidenceCards() {
-  const intersectionOnly = Boolean(activeCombinedFilter?.ocr && activeCombinedFilter?.asr && activeCombinedFilter.mode === 'and');
-  const matches = [...(activeCombinedFilter?.ocr?.matches || []), ...(activeCombinedFilter?.asr?.matches || [])]
-    .filter((match) => !intersectionOnly || activeCombinedFilter.videoSet.has(String(match.video_id || '').toUpperCase()));
-  if (!matches.length) { evidenceSection.hidden = true; return; }
-  const shown = evidenceShowAll ? matches : matches.slice(0, 8);
-  evidenceSection.hidden = false;
-  evidenceSection.innerHTML = `<div class="evidence-section-header"><span>Matched evidence (${matches.length}${intersectionOnly ? ' in intersection' : ''})</span><div>${matches.length > 8 ? `<button id="evidence-toggle" type="button" class="secondary-btn">${evidenceShowAll ? 'Show first 8' : `Show all ${matches.length}`}</button>` : ''} <button id="evidence-hide" type="button" class="secondary-btn">Hide</button></div></div><div class="evidence-grid"></div>`;
-  const grid = $('.evidence-grid', evidenceSection);
-  shown.forEach((match) => grid.append(createResultCard(matchToItem(match), { evidence: true })));
-  $('#evidence-toggle', evidenceSection)?.addEventListener('click', () => { evidenceShowAll = !evidenceShowAll; renderEvidenceCards(); });
-  $('#evidence-hide', evidenceSection)?.addEventListener('click', () => { evidenceSection.hidden = true; });
-}
-
-$('#filter-apply-btn')?.addEventListener('click', runCombinedFilter);
-$('#csv-search-btn')?.addEventListener('click', runCombinedFilter);
-$('#ocr-reset-filter-btn')?.addEventListener('click', resetCombinedFilter);
-[csvQueryInput, asrQueryInput].forEach((input) => input?.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); event.stopPropagation(); runCombinedFilter(); } }));
-$$('[data-clear-input]').forEach((button) => button.addEventListener('click', () => { const input = document.getElementById(button.dataset.clearInput); if (input) { input.value = ''; input.focus(); } }));
-$$('[data-mode]').forEach((button) => button.addEventListener('click', () => {
-  combineMode = button.dataset.mode;
-  localStorage.setItem('spatialKis.filterCombineMode', combineMode);
-  $$('[data-mode]').forEach((item) => { const active = item.dataset.mode === combineMode; item.classList.toggle('active', active); item.setAttribute('aria-pressed', String(active)); });
-  const signature = scopeSignature();
-  const ocrQuery = csvQueryInput?.value.trim() || '';
-  const asrQuery = asrQueryInput?.value.trim() || '';
-  const missingCachedResult = (ocrQuery && !modalityCaches.ocr.has(cacheKey(signature, ocrQuery)))
-    || (asrQuery && !modalityCaches.asr.has(cacheKey(signature, asrQuery)));
-  if ((ocrQuery || asrQuery) && missingCachedResult) runCombinedFilter();
-  else recombineFromCache();
-}));
-$$('[data-mode]').forEach((button) => { const active = button.dataset.mode === combineMode; button.classList.toggle('active', active); button.setAttribute('aria-pressed', String(active)); });
-
-// Visual search with abort/generation protection.
-async function expandPendingConditions(generation) {
-  if (!$('#expand')?.checked) return;
-  const pending = $$('.condition-wrapper').filter((wrapper) => $('.query-text', wrapper)?.value.trim() && !$('.expanded-input', wrapper)?.value.trim());
-  if (pending.length) statusEl.textContent = 'Translating queries…';
-  await Promise.all(pending.map(async (wrapper) => {
-    const query = $('.query-text', wrapper).value.trim();
-    try {
-      const response = await fetch('/api/expand', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: query }) });
-      const data = await response.json();
-      if (response.ok && generation === visualGeneration) { const target = $('.expanded-input', wrapper); target.value = data.variants?.at(-1) || query; target.dataset.auto = 'true'; }
-    } catch (_) {}
-  }));
-}
-
+// The visual request can be cleared while it is still in flight.
 async function runSearch() {
+  const conditions = getConditions();
+  if (!conditions.length) {
+    statusEl.textContent = 'Enter at least one visual condition.';
+    return;
+  }
   const generation = ++visualGeneration;
   visualSearchController?.abort();
   visualSearchController = new AbortController();
-  ++filterGeneration;
-  ocrAbortController?.abort();
-  asrAbortController?.abort();
-  const filterButton = $('#filter-apply-btn');
-  if (filterButton) { filterButton.disabled = false; filterButton.textContent = 'Apply filters'; }
-  await expandPendingConditions(generation);
-  if (generation !== visualGeneration) return;
-  const conditions = getConditions();
-  if (!conditions.length) { statusEl.textContent = 'Enter at least one visual condition.'; return; }
   const videoFilter = getScopeFilterTokens();
-  const searchScope = scopeSignature();
-  const request = { conditions, result_limit: 120, diversify: Boolean($('#diversify')?.checked), expand: Boolean($('#expand')?.checked), max_temporal_gap: Number($('#temporal-gap')?.value) || 45, video_filter: videoFilter.length ? videoFilter : null };
-  statusEl.textContent = 'Searching visual keyframes…';
+  const modelLabel = modelSelect.selectedOptions[0].textContent;
+  const request = {
+    conditions,
+    model: modelSelect.value,
+    result_limit: 120,
+    diversify: $('#diversify').checked,
+    expand: $('#expand').checked,
+    max_temporal_gap: Number($('#temporal-gap').value) || 45,
+    video_filter: videoFilter.length ? videoFilter : null,
+  };
   const searchButton = $('#search');
   searchButton.disabled = true;
+  clearVisualButton.disabled = false;
+  statusEl.textContent = `Searching with ${modelLabel}…`;
   const started = performance.now();
   try {
-    const response = await fetch('/api/search', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request), signal: visualSearchController.signal });
+    const response = await fetch('/api/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+      signal: visualSearchController.signal,
+    });
     const data = await response.json().catch(() => ({}));
     if (generation !== visualGeneration) return;
-    if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+    if (!response.ok) throw searchError(response, data);
     lastVisualResults = data.results || [];
-    lastVisualLatencyMs = Math.round(performance.now() - started);
-    baselineVisualResults = lastVisualResults;
-    baselineVisualLatencyMs = lastVisualLatencyMs;
-    baselineVisualScope = searchScope;
-    activeCombinedFilter = null;
-    if (csvResultsBar) csvResultsBar.hidden = true;
-    if (evidenceSection) evidenceSection.hidden = true;
     renderVisualResults();
-    updateFilterSummary();
+    const elapsed = Math.round(performance.now() - started);
+    statusEl.textContent = `${modelLabel} · ${lastVisualResults.length} results · ${getVisualCandidateVideos().length} videos · ${elapsed} ms`;
   } catch (error) {
-    if (error.name !== 'AbortError' && generation === visualGeneration) statusEl.textContent = `Visual search failed: ${error.message}`;
+    if (error.name !== 'AbortError' && generation === visualGeneration) {
+      statusEl.textContent = `Visual search failed: ${error.message}`;
+    }
   } finally {
-    if (generation === visualGeneration) searchButton.disabled = false;
+    if (generation === visualGeneration) {
+      searchButton.disabled = false;
+      visualSearchController = null;
+    }
   }
 }
-$('#search')?.addEventListener('click', runSearch);
+$('#search').addEventListener('click', runSearch);
+clearVisualButton.addEventListener('click', () => {
+  ++visualGeneration;
+  visualSearchController?.abort();
+  visualSearchController = null;
+  lastVisualResults = [];
+  renderVisualResults();
+  statusEl.textContent = 'Prompt results cleared.';
+  $('#search').disabled = false;
+  clearVisualButton.disabled = true;
+});
 
 // Result cards, density, and submitted visibility.
 function temporalPreview(item) {
@@ -861,24 +692,20 @@ function temporalPreview(item) {
   return { html, nextList };
 }
 
-function createResultCard(item, options = {}) {
+function createResultCard(item) {
   const card = document.createElement('article');
   card.className = 'card';
   const stem = cleanVideoStem(item.video_stem || item.video_id);
   const ms = itemMs(item);
   const timestamp = Number(item.timestamp || ms / 1000);
-  const requestedSource = item.source || (options.evidence ? 'ocr' : 'visual');
-  const source = requestedSource === 'asr' ? 'asr' : requestedSource === 'ocr' ? 'ocr' : 'visual';
+  const source = item.source === 'asr' || item.source === 'ocr' ? item.source : 'visual';
   const submitted = itemIsSubmitted(item);
   if (submitted) card.classList.add('submitted');
   if (copiedKeys.has(`${stem.toUpperCase()}|${ms}`)) card.classList.add('copied');
   const preview = temporalPreview(item);
   const image = imageUrl(item.image_path);
-  const evidenceMatch = !options.evidence && activeCombinedFilter
-    ? activeCombinedFilter.ocr?.byVideo[stem.toUpperCase()] || activeCombinedFilter.asr?.byVideo[stem.toUpperCase()]
-    : null;
-  const textMatch = options.evidence ? item : evidenceMatch;
-  const textClass = (textMatch?.source || source) === 'asr' ? 'asr-text-snippet' : '';
+  const textMatch = source === 'visual' ? null : item;
+  const textClass = source === 'asr' ? 'asr-text-snippet' : '';
   const interval = source === 'asr' ? `${formatTime(item.segment_start ?? timestamp, true)}–${formatTime(item.segment_end ?? item.end_timestamp ?? item.segment_start ?? timestamp, true)}` : `#${item.frame_id ?? Math.round(timestamp * 25)}`;
   const primaryFrame = item.frame_id ?? Math.round(timestamp * 25);
   const stage1Caption = preview.nextList.length ? `<div class="card-submeta scene-caption"><span class="card-tag">Scene 1</span><span>${ms} ms</span><span>· #${escapeHtml(String(primaryFrame))}</span></div>` : '';
@@ -904,10 +731,6 @@ function renderVisualResults() {
   if (hideSubmitted) visible = visible.filter((item) => !itemIsSubmitted(item));
   visible.forEach((item) => results.append(createResultCard(item)));
   if (resultCount) resultCount.textContent = `${visible.length}${hideSubmitted && beforeHide !== visible.length ? ` / ${beforeHide}` : ''} results`;
-  if (lastVisualResults.length) {
-    const filteredLabel = activeCombinedFilter && !activeCombinedFilter.direct ? ` · searched inside ${activeCombinedFilter.videoSet.size} videos after ${activeCombinedFilter.mode.toUpperCase()}` : '';
-    statusEl.textContent = `${visible.length} visual results · ${getVisualCandidateVideos().length} videos · ${lastVisualLatencyMs} ms${filteredLabel}`;
-  }
 }
 
 function applyDensity() {
@@ -918,7 +741,6 @@ $$('[data-density]').forEach((button) => button.addEventListener('click', () => 
 const hideSubmittedInput = $('#hide-submitted');
 if (hideSubmittedInput) { hideSubmittedInput.checked = hideSubmitted; hideSubmittedInput.addEventListener('change', () => { hideSubmitted = hideSubmittedInput.checked; localStorage.setItem('spatialKis.hideSubmitted', String(hideSubmitted)); renderVisualResults(); }); }
 applyDensity();
-updateFilterSummary();
 
 // Inspect modal, segment playback, neighbors, and keyboard controls.
 function closeInspect() {

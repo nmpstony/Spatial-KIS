@@ -101,6 +101,14 @@ C:\Users\phung\miniconda3\envs\retrieval_baseline\python.exe -m uvicorn spatial_
 Sau khi máy chủ khởi động thành công, mở trình duyệt web và truy cập:
 👉 **`http://localhost:8010`**
 
+Demo mặc định dùng **SigLIP 2 So400m** với prompt gốc. SigLIP 2 Base và So400m
+dùng các file `siglip2.fp16` và `siglip2_so400m.fp16` cùng các file
+`*_progress.json` tương ứng. Đặt chúng trong thư mục `tkis_benchmark` cạnh
+thư mục artifact, hoặc chọn thư mục khác qua `SPATIAL_KIS_BENCHMARK_INDEX`.
+Thứ tự keyframe trong embedding phải khớp với `memmap_index/records.pkl`.
+`SPATIAL_KIS_MODEL_CACHE` chỉ định nơi lưu checkpoint nếu dùng cache riêng.
+OpenCLIP dùng index của artifact và hỗ trợ truy vấn theo vùng 3×3.
+
 ---
 
 ## 🛑 Dừng Hệ Thống Khi Không Sử Dụng

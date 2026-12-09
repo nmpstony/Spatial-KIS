@@ -6,3 +6,7 @@
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition-duration:.01ms!important;animation-duration:.01ms!important}}
 .card.copied.submitted::before{content:"COPIED";position:absolute;top:39px;right:14px;z-index:2;padding:3px 6px;border-radius:5px;background:#18548d;color:#cbe8ff;font-size:9px;font-weight:850}
 .scene-caption{align-items:center;min-height:20px}.next-scene-box,.grid-compact .next-scene-box{display:block;width:100%;margin-top:8px;padding:6px;border:1px solid #3b315b;border-radius:8px;background:#1b172b;cursor:pointer}.next-scene-box:focus-visible{outline:2px solid var(--purple);outline-offset:2px}.next-scene-box img,.next-scene-box .card-media,.grid-compact .next-scene-box img,.grid-compact .next-scene-box .card-media{display:block;width:100%;aspect-ratio:16/9;object-fit:cover}.next-scene-box .scene-caption{margin:6px 2px 1px}
+.modality-search-btn{width:100%;margin-top:7px}
+.evidence-section[aria-label]{scroll-margin-top:100px}
+.evidence-section-header>div{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
+.region-select:disabled{opacity:.56;cursor:default}

@@ -7,11 +7,11 @@
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
   <title>Spatial KIS — Truy vấn đa phương thức &amp; DRES</title>
-  <link rel="stylesheet" href="/style.css?v=9.0">
+  <link rel="stylesheet" href="/style.css?v=9.1">
 </head>
 <body class="sidebar-open">
   <div class="app-shell">
-    <aside id="sidebar" class="sidebar" aria-label="Filters and Scope">
+    <aside id="sidebar" class="sidebar" aria-label="Search tools and scope">
       <div class="sidebar-header">
         <div><div class="eyebrow">MULTIMODAL RETRIEVAL</div><h1>Spatial KIS</h1></div>
         <button id="sidebar-toggle" class="icon-btn" type="button" aria-expanded="true" aria-controls="sidebar" title="Thu gọn (Ctrl+B)">←</button>
@@ -33,17 +33,14 @@
         <details class="index-card" open><summary><span class="modality-dot asr-dot"></span><b>ASR Index</b><span id="asr-meta-badge" class="index-meta">Checking…</span></summary><div class="index-actions"><input id="asr-file-input" class="visually-hidden" type="file" accept=".csv"><button id="asr-upload-btn" type="button" class="secondary-btn">Upload asr_*.csv</button></div></details>
       </section>
 
-      <section id="post-ocr-panel" class="side-section" aria-labelledby="filters-title">
-        <div class="section-heading"><div><span class="section-number">03</span><h2 id="filters-title">Text &amp; speech filters</h2></div></div>
+      <section class="side-section" aria-labelledby="transcript-search-title">
+        <div class="section-heading"><h2 id="transcript-search-title">Text &amp; speech search</h2></div>
         <label class="filter-label" for="csv-query-input"><span class="modality-badge ocr">OCR</span> Text on screen</label>
         <div class="clearable-input"><input id="csv-query-input" type="text" placeholder="Từ khóa OCR..."><button type="button" data-clear-input="csv-query-input" aria-label="Xóa OCR query">×</button></div>
-        <p class="field-hint">exact / accent-insensitive / OCR fuzzy</p>
+        <button id="ocr-search" type="button" class="secondary-btn modality-search-btn">Search OCR</button>
         <label class="filter-label" for="asr-query-input"><span class="modality-badge asr">ASR</span> Audio / Speech</label>
         <div class="clearable-input"><input id="asr-query-input" type="text" placeholder="Nội dung lời nói..."><button type="button" data-clear-input="asr-query-input" aria-label="Xóa ASR query">×</button></div>
-        <p class="field-hint">Vietnamese transcript / numbers preserved</p>
-        <div class="combine-row"><span>Combine</span><div class="segmented" role="group" aria-label="Filter combine mode"><button id="filter-combine-and" type="button" data-mode="and" class="active" aria-pressed="true">AND</button><button id="filter-combine-or" type="button" data-mode="or" aria-pressed="false">OR</button></div></div>
-        <div class="filter-actions"><button id="filter-apply-btn" type="button" class="primary-btn">Apply filters</button><button id="csv-search-btn" type="button" class="alias-btn" tabindex="-1" aria-hidden="true">Apply filters</button><button id="ocr-reset-filter-btn" type="button" class="secondary-btn">Reset</button></div>
-        <div id="ocr-candidate-badge" class="candidate-summary">Direct corpus search available</div>
+        <button id="asr-search" type="button" class="secondary-btn modality-search-btn">Search ASR</button>
       </section>
     </aside>
 
@@ -61,19 +58,30 @@
       </section>
 
       <div class="workspace-content">
-        <header class="workspace-header"><div><div class="eyebrow">SPATIAL + TEMPORAL SEARCH</div><h2>Build visual sequence</h2></div><p>Describe objects and their 3×3 spatial regions, then chain scenes over time.</p></header>
+        <header class="workspace-header"><h2>Build visual sequence</h2></header>
+        <div class="controls-row">
+          <label for="search-model">Model
+            <select id="search-model">
+              <option value="siglip2_so400m" selected>SigLIP 2 So400m/14-224</option>
+              <option value="siglip2">SigLIP 2 Base/16</option>
+              <option value="openclip">OpenCLIP ViT-B/16</option>
+            </select>
+          </label>
+          <label><input id="expand" type="checkbox"> Auto translate VI→EN</label>
+          <span id="model-region-hint" class="field-hint">SigLIP searches the full frame. OpenCLIP supports 3×3 regions.</span>
+        </div>
         <section id="scenes-container" aria-label="Visual search scenes"></section>
-        <div class="controls-row"><button id="add-scene" type="button" class="temporal-btn">+ Next scene</button><label><input id="expand" type="checkbox" checked> Auto translate VI→EN</label><label><input id="diversify" type="checkbox" checked> Diversify shots</label><label>Δt max <input id="temporal-gap" class="number-input" type="number" min="2" max="180" value="45"> sec</label></div>
-        <div class="search-bar-row"><button id="search" type="button" class="search-btn">Search visual scenes</button><span id="status" role="status"></span></div>
-        <section id="csv-results-bar" class="evidence-bar" hidden aria-live="polite"></section>
-        <section id="ocr-results-section" class="evidence-section" hidden></section>
+        <div class="controls-row"><button id="add-scene" type="button" class="temporal-btn">+ Next scene</button><label><input id="diversify" type="checkbox" checked> Diversify shots</label><label>Δt max <input id="temporal-gap" class="number-input" type="number" min="2" max="180" value="45"> sec</label></div>
+        <div class="search-bar-row"><button id="search" type="button" class="search-btn">Search visual scenes</button><button id="clear-visual-results" type="button" class="secondary-btn" disabled>Clear prompt results</button><span id="status" role="status"></span></div>
+        <section id="ocr-results-section" class="evidence-section" aria-label="OCR search results" hidden></section>
+        <section id="asr-results-section" class="evidence-section" aria-label="ASR search results" hidden></section>
         <div class="results-toolbar"><div><span class="toolbar-label">Grid</span><div class="segmented small"><button id="density-comfortable" type="button" data-density="comfortable">Comfortable</button><button id="density-compact" type="button" data-density="compact">Compact</button></div></div><label class="switch-row"><input id="hide-submitted" type="checkbox"><span>Hide submitted</span></label><span id="result-count" class="result-count">0 results</span></div>
         <section id="results" class="results" aria-label="Visual search results"></section>
       </div>
     </main>
   </div>
 
-  <button id="sidebar-handle" type="button" aria-expanded="true" aria-controls="sidebar" aria-label="Collapse filters" title="Toggle filters (Ctrl+B)">☰</button>
+  <button id="sidebar-handle" type="button" aria-expanded="true" aria-controls="sidebar" aria-label="Collapse sidebar" title="Toggle sidebar (Ctrl+B)">☰</button>
   <div id="sidebar-scrim" hidden></div>
   <div id="action-toast" class="action-toast" role="status" aria-live="polite" hidden></div>
 
@@ -86,6 +94,6 @@
     <div class="neighbors-section"><h4>Neighbor keyframes</h4><div id="neighbors-strip" class="neighbors-strip"></div></div>
     <footer class="shortcut-legend"><kbd>Space</kbd> Play · <kbd>←/→</kbd> ±1s · <kbd>Shift</kbd> ±5s · <kbd>,/.</kbd> frame · <kbd>C</kbd> Copy · <kbd>Ctrl↵</kbd> KIS · <kbd>Ctrl⇧↵</kbd> Q&amp;A · <kbd>Esc</kbd> Close</footer>
   </dialog>
-  <script src="/app.js?v=9.0"></script>
+  <script src="/app.js?v=9.1"></script>
 </body>
 </html>

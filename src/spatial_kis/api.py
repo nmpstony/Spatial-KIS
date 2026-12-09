@@ -8,8 +8,9 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from functools import wraps
+from functools import cache, wraps
 from pathlib import Path
+from typing import Literal
 
 import torch
 from fastapi import FastAPI, HTTPException, Query
@@ -47,6 +48,13 @@ VIDEO_ROOT = find_video_root()
 MILVUS_URI = os.environ.get("MILVUS_URI", "http://localhost:19530")
 BACKEND_MODE = os.environ.get("SPATIAL_KIS_BACKEND", "auto").lower()
 HISTORY_PATH = ARTIFACT / "session_history.jsonl"
+BENCHMARK_INDEX = Path(os.environ.get("SPATIAL_KIS_BENCHMARK_INDEX", ARTIFACT.parent / "tkis_benchmark"))
+MODEL_CACHE = Path(os.environ.get("SPATIAL_KIS_MODEL_CACHE", Path(__file__).resolve().parents[3] / ".hf-cache"))
+SIGLIP_MODELS = {
+    "siglip2": ("google/siglip2-base-patch16-224", 768),
+    "siglip2_so400m": ("google/siglip2-so400m-patch14-224", 1152),
+}
+_siglip_lock = threading.Lock()
 
 
 def _synchronized_singleton(fn):
@@ -83,6 +91,7 @@ class Condition(BaseModel):
 
 class SearchRequest(BaseModel):
     conditions: list[Condition] = Field(min_length=1, max_length=12)
+    model: Literal["openclip", "siglip2", "siglip2_so400m"] = "openclip"
     top_k: int = Field(default=300, ge=20, le=2048)
     result_limit: int = Field(default=60, ge=1, le=500)
     diversify: bool = True
@@ -169,6 +178,32 @@ def encoder() -> Encoder:
     return Encoder()
 
 
+class SiglipEncoder:
+    def __init__(self, checkpoint: str) -> None:
+        from transformers import AutoTokenizer, SiglipConfig, SiglipTextModel
+
+        slug = checkpoint.split("/")[-1]
+        local = MODEL_CACHE / slug
+        if not local.is_dir():
+            snapshots = MODEL_CACHE / "hub" / ("models--" + checkpoint.replace("/", "--")) / "snapshots"
+            local = next((p for p in sorted(snapshots.glob("*")) if (p / "model.safetensors").is_file()), local)
+        source = str(local) if local.is_dir() else checkpoint
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        dtype = torch.float16 if self.device.type == "cuda" else torch.float32
+        config = SiglipConfig.from_pretrained(source).text_config
+        self.model = SiglipTextModel.from_pretrained(source, config=config, torch_dtype=dtype).to(self.device).eval()
+        self.tokenizer = AutoTokenizer.from_pretrained(source)
+        self.max_length = config.max_position_embeddings
+
+    @torch.inference_mode()
+    def texts(self, items: list[str]) -> list[list[float]]:
+        tokens = self.tokenizer(
+            items, truncation=True, padding="max_length", max_length=self.max_length, return_tensors="pt"
+        ).to(self.device)
+        embeddings = self.model(**tokens).pooler_output
+        return torch.nn.functional.normalize(embeddings.float(), dim=-1).cpu().tolist()
+
+
 @_synchronized_singleton
 def state() -> dict:
     try:
@@ -187,6 +222,21 @@ def client() -> MilvusClient:
 @_synchronized_singleton
 def local_engine() -> LocalMemmapIndex:
     return LocalMemmapIndex(ARTIFACT)
+
+
+@cache
+def _siglip_search_components(model: str) -> tuple[LocalMemmapIndex, SiglipEncoder]:
+    checkpoint, dim = SIGLIP_MODELS[model]
+    engine = local_engine()
+    vectors = BENCHMARK_INDEX / f"{model}.fp16"
+    marker = BENCHMARK_INDEX / f"{model}_progress.json"
+    try:
+        complete = json.loads(marker.read_text(encoding="utf-8")) == engine.count
+        if not complete or vectors.stat().st_size != engine.count * dim * 2:
+            raise ValueError("incomplete or incompatible matrix")
+        return engine.with_full_frame_embeddings(vectors, dim), SiglipEncoder(checkpoint)
+    except (OSError, ValueError, RuntimeError) as error:
+        raise HTTPException(503, f"Cannot load {checkpoint}: {error}") from error
 
 
 @_synchronized_singleton
@@ -274,32 +324,36 @@ def run_conditions(conditions: list[Condition], top_k: int, expand: bool) -> lis
 
 
 def search(request: SearchRequest) -> dict:
-    if use_local_engine():
-        engine = local_engine()
-        cond_texts = [resolve_condition_texts(cond, request.expand) for cond in request.conditions]
-        flat_texts = [t for sublist in cond_texts for t in sublist]
-        flat_vecs = encoder().texts(flat_texts)
-        vec_map = dict(zip(flat_texts, flat_vecs))
-        evaluated: list[tuple[tuple[int, ...], list[list[float]], float, int]] = []
-        for cond, texts in zip(request.conditions, cond_texts):
-            q_vecs = [vec_map[t] for t in texts]
-            evaluated.append((region_ids(cond.region), q_vecs, cond.weight, cond.stage))
-        allowed_vids = engine.resolve_allowed_videos(request.video_filter)
-        return engine.search_conditions(
-            evaluated_conditions=evaluated,
-            top_k=request.top_k,
-            result_limit=request.result_limit,
-            diversify=request.diversify,
-            max_temporal_gap=request.max_temporal_gap,
-            allowed_videos=allowed_vids,
+    if request.model in SIGLIP_MODELS:
+        if any(region_ids(cond.region) != (0,) for cond in request.conditions):
+            raise HTTPException(422, "SigLIP models use full-frame embeddings. Select OpenCLIP for regions.")
+        with _siglip_lock:
+            engine, text_encoder = _siglip_search_components(request.model)
+    elif use_local_engine():
+        engine, text_encoder = local_engine(), encoder()
+    else:
+        first = conjunction(
+            run_conditions(request.conditions, request.top_k, request.expand),
+            [item.weight for item in request.conditions],
         )
+        results = diversify_by_shot(first, request.result_limit) if request.diversify else first[:request.result_limit]
+        return {"kind": "frames", "results": results, "raw_count": len(first)}
 
-    first = conjunction(
-        run_conditions(request.conditions, request.top_k, request.expand),
-        [item.weight for item in request.conditions],
+    cond_texts = [resolve_condition_texts(cond, request.expand) for cond in request.conditions]
+    flat_texts = list(dict.fromkeys(text for texts in cond_texts for text in texts))
+    vec_map = dict(zip(flat_texts, text_encoder.texts(flat_texts)))
+    evaluated = [
+        (region_ids(cond.region), [vec_map[text] for text in texts], cond.weight, cond.stage)
+        for cond, texts in zip(request.conditions, cond_texts)
+    ]
+    return engine.search_conditions(
+        evaluated_conditions=evaluated,
+        top_k=request.top_k,
+        result_limit=request.result_limit,
+        diversify=request.diversify,
+        max_temporal_gap=request.max_temporal_gap,
+        allowed_videos=engine.resolve_allowed_videos(request.video_filter),
     )
-    results = diversify_by_shot(first, request.result_limit) if request.diversify else first[:request.result_limit]
-    return {"kind": "frames", "results": results, "raw_count": len(first)}
 
 
 app = FastAPI(title="Spatial KIS")
@@ -308,15 +362,13 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 
 @app.on_event("startup")
 def _warmup_models() -> None:
-    from .expander import expander as get_expander
-
     def _bg() -> None:
         try:
-            encoder()
-            if use_local_engine():
-                eng = local_engine()
-                eng._region_tensor_fp32(0)
-            get_expander()
+            with _siglip_lock:
+                _siglip_search_components("siglip2_so400m")
+        except HTTPException:
+            pass
+        try:
             asr_engine()
             csv_engine()
         except Exception:
